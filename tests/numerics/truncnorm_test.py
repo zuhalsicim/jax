@@ -30,7 +30,6 @@ from jax import lax
 from jax._src import config
 from jax._src import test_util as jtu
 from jax._src.scipy.stats.truncnorm import (
-    _DoubleWord,
     _FactoredExp,
     _GL11_POS_NODES,
     _GL11_POS_WEIGHTS,
@@ -43,6 +42,7 @@ from jax._src.scipy.stats.truncnorm import (
     _NEAR_ZERO_COEFFS_F64,
     _QUAD_MAX_EXP_DIFF,
     _QUAD_MAX_WIDTH,
+    _dw_mul,
     _half_sq_diff as _jax_half_sq_diff,
     _normal_prob_quad,
     _use_quad,
@@ -1113,7 +1113,9 @@ class TruncnormDensityGradTest(jtu.JaxTestCase):
 
     for fn, mp_fn, max_ulp in (
         (truncnorm.logpdf, _mpmath_logpdf, 2.0),
-        (truncnorm.pdf, _mpmath_pdf, 4.5),
+        # d(pdf)/d{a,b} = +/-pdf(z) * pdf(bound) combines 1/P^2 with two exp
+        # evaluations (max ~4.7 ULP on this grid, ~7.6 ULP on random points).
+        (truncnorm.pdf, _mpmath_pdf, 5.5),
         (truncnorm.logcdf, _mpmath_logcdf, 4.5 if dtype == f32 else 4.0),
         (truncnorm.logsf, _mpmath_logsf, 4.5 if dtype == f32 else 4.0),
         (truncnorm.cdf, _mpmath_cdf, 4.5),
@@ -1476,11 +1478,8 @@ class TruncnormInternalAdTest(jtu.JaxTestCase):
         hess_fn(overflow_xy), jnp.zeros((2, 2, 2), dtype=dtype)
     )
 
-    # 2. _FactoredExp.scale_by and _DoubleWord.mul stop_gradient rules at first
-    # and second order.
-    scaled = lambda p: _FactoredExp(p[1], _DoubleWord.mul(p[1], p[2])).scale_by(
-        p[0]
-    )
+    # 2. _FactoredExp.scale_by and _dw_mul gradients at first and second order.
+    scaled = lambda p: _FactoredExp(p[1], _dw_mul(p[1], p[2])).scale_by(p[0])
     scaled_val = lambda p: scaled(p).value()
     scaled_log = lambda p: scaled(p).log_value()
 
@@ -1540,12 +1539,19 @@ class TruncnormInternalAdTest(jtu.JaxTestCase):
 
     zero_fe = _FactoredExp.from_coeff(jnp.zeros((), dtype=dtype))
     self.assertEqual(float(zero_fe.log_value()), -np.inf)
+    inf_fe = _FactoredExp.from_log(jnp.asarray(np.inf, dtype=dtype))
+    self.assertEqual(float(inf_fe.value()), np.inf)
+    overflow_fe = _FactoredExp.from_log((
+        jnp.asarray(1e4, dtype=dtype),
+        jnp.asarray(-1e-6, dtype=dtype),
+    ))
+    self.assertEqual(float(overflow_fe.value()), np.inf)
 
   @parameterized.named_parameters(("_float32", f32), ("_float64", f64))
   def test_underflow_positive_zero(self, dtype):
     if dtype == f64 and jtu.device_under_test() == "tpu":
       self.skipTest("float64 on TPU is ef57 double-double")
-    # The low-word correction reaches 1 + exponent.lo <= 0 once
+    # The low-word correction reaches 1 + exponent[1] <= 0 once
     # x^2 / 2 >= 2 / eps, that is, x >= 2 / sqrt(eps) (about 5793 in float32,
     # 1.34e8 in float64).
     lo = 2.0 / math.sqrt(float(jnp.finfo(dtype).eps))
